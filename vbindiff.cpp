@@ -167,6 +167,7 @@ class FileDisplay
   void         resize();
   void         shutDown();
   void         display();
+  void         hide() { win.hide(); };
   bool         edit(const FileDisplay* other);
   const Byte*  getBuffer() const { return data->buffer; };
   void         move(int step)    { moveTo(offset + step); };
@@ -187,6 +188,10 @@ class Difference
   const FileDisplay*  file1;
   const FileDisplay*  file2;
   int                 numDiffs;
+  vector<int>         map1;
+  vector<int>         map2;
+  bool                mapped;
+  bool blocksEqual(int block1, int block2) const;
  public:
   Difference(const FileDisplay* aFile1, const FileDisplay* aFile2);
   ~Difference();
@@ -234,6 +239,7 @@ const char*  displayTable = asciiDisplayTable;
 const char*  program_name; // Name under which this program was invoked
 LockState    lockState = lockNeither;
 bool         singleFile = false;
+bool         shiftedCompare = false;
 
 int  numLines  = 9;       // Number of lines of each file to display
 int  bufSize   = numLines * lineWidth;
@@ -288,7 +294,8 @@ int safeUC(int c)
 Difference::Difference(const FileDisplay* aFile1, const FileDisplay* aFile2)
 : data(NULL),
   file1(aFile1),
-  file2(aFile2)
+  file2(aFile2),
+  numDiffs(0), mapped(false)
 {
 } // end Difference::Difference
 
@@ -297,6 +304,14 @@ Difference::~Difference()
 {
   delete [] reinterpret_cast<Byte*>(data);
 } // end Difference::~Difference
+
+bool Difference::blocksEqual(int block1, int block2) const
+{
+  int len1 = min(lineWidth, file1->bufContents - block1 * lineWidth);
+  int len2 = min(lineWidth, file2->bufContents - block2 * lineWidth);
+  return len1 == len2 &&
+         memcmp(file1->data->line[block1], file2->data->line[block2], len1) == 0;
+}
 
 //--------------------------------------------------------------------
 // Compute differences:
@@ -319,32 +334,122 @@ int Difference::compute()
 
   memset(data->buffer, 0, bufSize); // Clear the difference table
 
-  int  different = 0;
+  if (shiftedCompare) {
+    // Build a longest-common-subsequence alignment of 16-byte blocks.  The
+    // final block may be shorter and is compared using its actual length.
+    // Each output row contains a block from either side or a matching pair.
+    int n1 = (file1->bufContents + lineWidth - 1) / lineWidth;
+    int n2 = (file2->bufContents + lineWidth - 1) / lineWidth;
+    if (!n1 && !n2) return -1;
 
-  const Byte*  buf1 = file1->data->buffer;
-  const Byte*  buf2 = file2->data->buffer;
+    vector< vector<int> > lcs(n1 + 1, vector<int>(n2 + 1, 0));
+    for (int a = n1 - 1; a >= 0; --a) {
+      for (int b = n2 - 1; b >= 0; --b) {
+      if (blocksEqual(a, b))
+        lcs[a][b] = lcs[a + 1][b + 1] + 1;
+      else
+        lcs[a][b] = max(lcs[a + 1][b], lcs[a][b + 1]);
+      }
+    }
 
-  int  size = min(file1->bufContents, file2->bufContents);
+    map1.clear();
+    map2.clear();
+    int a = 0, b = 0;
+    while ((a < n1 || b < n2) && (int)map1.size() < numLines) {
+    if (a < n1 && b < n2 && blocksEqual(a, b)) {
+      map1.push_back(a++);
+      map2.push_back(b++);
+    } else if (b < n2 && (a == n1 || lcs[a][b + 1] > lcs[a + 1][b])) {
+      map1.push_back(-1);
+      map2.push_back(b++);
+    } else {
+      map1.push_back(a++);
+      map2.push_back(-1);
+      }
+    }
 
-  int  i;
-  for (i = 0; i < size; i++)
-    if (*(buf1++) != *(buf2++)) {
+    // LCS represents a changed block as a deletion followed by an insertion.
+    // When a gap between matching anchors contains the same number of blocks
+    // on both sides, pair them as modifications instead of using two rows.
+    vector<int> paired1, paired2;
+    for (int row = 0; row < (int)map1.size();) {
+      if (map1[row] >= 0 && map2[row] >= 0) {
+        paired1.push_back(map1[row]);
+        paired2.push_back(map2[row]);
+        ++row;
+        continue;
+      }
+
+      int end = row;
+      vector<int> left, right;
+      while (end < (int)map1.size() &&
+             (map1[end] < 0 || map2[end] < 0)) {
+        if (map1[end] >= 0) left.push_back(map1[end]);
+        if (map2[end] >= 0) right.push_back(map2[end]);
+        ++end;
+      }
+      if (!left.empty() && left.size() == right.size()) {
+        for (int i = 0; i < (int)left.size(); ++i) {
+          paired1.push_back(left[i]);
+          paired2.push_back(right[i]);
+        }
+      } else {
+        for (int i = row; i < end; ++i) {
+          paired1.push_back(map1[i]);
+          paired2.push_back(map2[i]);
+        }
+      }
+      row = end;
+    }
+    map1.swap(paired1);
+    map2.swap(paired2);
+    mapped = true;
+
+    int different = 0;
+    for (int row = 0; row < (int)map1.size(); ++row) {
+      if (map1[row] < 0 || map2[row] < 0 ||
+          !blocksEqual(map1[row], map2[row])) {
+        memset(data->line[row], true, lineWidth);
+        int len1 = map1[row] < 0 ? 0 :
+                   min(lineWidth, file1->bufContents - map1[row] * lineWidth);
+        int len2 = map2[row] < 0 ? 0 :
+                   min(lineWidth, file2->bufContents - map2[row] * lineWidth);
+        if (!len1 || !len2) {
+          different += max(len1, len2);
+        } else {
+          int common = min(len1, len2);
+          different += max(len1, len2) - common;
+          for (int j = 0; j < common; ++j)
+            if (file1->data->line[map1[row]][j] !=
+                file2->data->line[map2[row]][j])
+              ++different;
+        }
+      }
+    }
+
+    numDiffs = different;
+    return different;
+  }
+
+  mapped = false;
+  int different = 0;
+  int size = min(file1->bufContents, file2->bufContents);
+  int i;
+  for (i = 0; i < size; ++i)
+    if (file1->data->buffer[i] != file2->data->buffer[i]) {
       data->buffer[i] = true;
       ++different;
     }
 
   size = max(file1->bufContents, file2->bufContents);
-
   if (i < size) {
-    // One buffer has more data than the other:
     different += size - i;
-    for (; i < size; i++)
-      data->buffer[i] = true;   // These bytes are only in 1 buffer
-  } else if (!size)
-    return -1;                  // Both buffers are empty
+    for (; i < size; ++i) data->buffer[i] = true;
+  } else if (!size) {
+    return -1;
+  }
 
   numDiffs = different;
-
   return different;
 } // end Difference::compute
 
@@ -457,6 +562,62 @@ void FileDisplay::display()
 {
   if (!fileName[0]) return;
 
+  // In comparison mode the top window owns a compact side-by-side view.
+  if (shiftedCompare && diffs && this == diffs->file2) return;
+  if (shiftedCompare && diffs && this == diffs->file1 && diffs->mapped) {
+    char title[screenWidth + 1];
+    snprintf(title, sizeof(title), "%-35.35s  %-35.35s",
+             fileName, diffs->file2->fileName);
+    win.put(0, 0, title);
+    win.putAttribs(0, 0, cFileName, screenWidth);
+
+    for (int row = 0; row < numLines; ++row) {
+      char line[screenWidth + 1];
+      memset(line, ' ', screenWidth);
+      line[screenWidth] = '\0';
+      int a = (row < (int)diffs->map1.size()) ? diffs->map1[row] : -1;
+      int b = (row < (int)diffs->map2.size()) ? diffs->map2[row] : -1;
+      if (row < (int)diffs->map1.size()) {
+        FPos rowOffset = offset + row * lineWidth;
+        sprintf(line, "%04X %04X:", Word(rowOffset >> 16),
+                Word(rowOffset & 0xffff));
+        line[10] = ' ';
+      }
+      int len1 = a < 0 ? 0 : min(lineWidth, bufContents - a * lineWidth);
+      int len2 = b < 0 ? 0 :
+                 min(lineWidth, diffs->file2->bufContents - b * lineWidth);
+      if (a >= 0)
+        for (int j = 0; j < len1; ++j) {
+          line[11 + j*2] = hexDigits[data->line[a][j] >> 4];
+          line[12 + j*2] = hexDigits[data->line[a][j] & 15];
+        }
+      if (b >= 0)
+        for (int j = 0; j < len2; ++j) {
+          line[45 + j*2] = hexDigits[diffs->file2->data->line[b][j] >> 4];
+          line[46 + j*2] = hexDigits[diffs->file2->data->line[b][j] & 15];
+        }
+      win.put(0, row + 1, line);
+      if (a < 0 && b >= 0) win.putAttribs(45, row + 1, cFileDiff, len2 * 2);
+      if (b < 0 && a >= 0) win.putAttribs(11, row + 1, cFileDiff, len1 * 2);
+      if (a >= 0 && b >= 0 && !diffs->blocksEqual(a, b)) {
+        int common = min(len1, len2);
+        for (int j = 0; j < common; ++j)
+          if (data->line[a][j] != diffs->file2->data->line[b][j]) {
+            win.putAttribs(11 + j*2, row + 1, cFileDiff, 2);
+            win.putAttribs(45 + j*2, row + 1, cFileDiff, 2);
+          }
+        if (len1 > common)
+          win.putAttribs(11 + common*2, row + 1, cFileDiff,
+                         (len1 - common) * 2);
+        if (len2 > common)
+          win.putAttribs(45 + common*2, row + 1, cFileDiff,
+                         (len2 - common) * 2);
+      }
+    }
+    win.update();
+    return;
+  }
+
   FPos  lineOffset = offset;
 
   short i,j,index,lineLength;
@@ -470,20 +631,24 @@ void FileDisplay::display()
 
   for (i = 0; i < numLines; i++) {
 //    cerr << i << '\n';
+    int sourceLine = i;
+    lineOffset = offset + sourceLine * lineWidth;
+
     char*  str = buf2;
     str +=
       sprintf(str, "%04X %04X:",Word(lineOffset>>16),Word(lineOffset&0xFFFF));
 
-    lineLength  = min(lineWidth, bufContents - i*lineWidth);
+    lineLength  = min(lineWidth, bufContents - sourceLine*lineWidth);
+    if (lineLength < 0) lineLength = 0;
 
     for (j = 0, index = -1; j < lineLength; j++) {
       if (j % 8 == 0) {
         *(str++) = ' ';
         ++index;
       }
-      str += sprintf(str, "%02X ", data->line[i][j]);
+      str += sprintf(str, "%02X ", data->line[sourceLine][j]);
 
-      buf[index++] = displayTable[data->line[i][j]];
+      buf[index++] = displayTable[data->line[sourceLine][j]];
     }
     if (index < 0) index = 0; // in case nothing was printed in this line
     memset(buf + index, ' ', sizeof(buf) - index - 1);
@@ -498,7 +663,6 @@ void FileDisplay::display()
           win.putAttribs(j*3 + leftMar  + (j>7),i+1, cFileDiff,2);
           win.putAttribs(j   + leftMar2 + (j>7),i+1, cFileDiff,1);
         }
-    lineOffset += lineWidth;
   } // end for i up to numLines
 
   win.update();
@@ -875,10 +1039,10 @@ void calcScreenLayout(bool resize = true)
   }
 
   numLines = screenY - promptHeight - (singleFile ? 1 : 2);
-
-  if (singleFile)
+  if (singleFile || shiftedCompare) {
     linesBetween = 0;
-  else {
+    if (shiftedCompare && !singleFile) ++numLines;
+  } else {
     linesBetween = numLines % 2;
     numLines = (numLines - linesBetween) / 2;
   }
@@ -1380,9 +1544,9 @@ bool initialize()
   inWin.setAttribs(cPromptWin);
   inWin.hide();
 
-  int y;
-  if (singleFile) y = numLines + 1;
-  else            y = numLines * 2 + linesBetween + 2;
+  int y = (singleFile || shiftedCompare)
+        ? numLines + 1
+        : numLines * 2 + linesBetween + 2;
 
   promptWin.init(0,y, screenWidth,promptHeight, cBackground);
   showPrompt();
@@ -1391,7 +1555,10 @@ bool initialize()
 
   file1.init(0, (singleFile ? NULL : &diffs));
 
-  if (!singleFile) file2.init(numLines + linesBetween + 1, &diffs);
+  if (!singleFile) {
+    file2.init(shiftedCompare ? 0 : numLines + linesBetween + 1, &diffs);
+    if (shiftedCompare) file2.hide();
+  }
 
   return true;
 } // end initialize
@@ -1769,6 +1936,7 @@ If FILE2 is omitted, just display FILE1.\n\
 Options:\n\
       --help               display this help information and exit\n\
       -L, --license        display license & warranty information and exit\n\
+      -S, --shifted        align 16-byte blocks and display side by side\n\
       -V, --version        display version information and exit\n";
   }
 
@@ -1795,10 +1963,12 @@ bool usage(GetOpt* getopt, const GetOpt::Option* option,
 
 void processOptions(int& argc, char**& argv)
 {
+  static GetOpt::Found shiftedFound;
   static const GetOpt::Option options[] =
   {
     { '?', "help",       NULL, 0, &usage },
     { 'L', "license",    NULL, 0, &license },
+    { 'S', "shifted",    &shiftedFound, 0, NULL },
     { 'V', "version",    NULL, 0, &usage },
     { 0 }
   };
@@ -1807,6 +1977,7 @@ void processOptions(int& argc, char**& argv)
   int argi = getopt.process(argc, const_cast<const char**>(argv));
   if (getopt.error)
     usage(true, 1);
+  shiftedCompare = (shiftedFound != GetOpt::notFound);
 
   if (argi >= argc)
     argc = 1;           // No arguments
